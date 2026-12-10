@@ -21,7 +21,7 @@ class InferenceWorker:
         self.ready = False
         self.scratch = tempfile.TemporaryDirectory(prefix="suction_sim_")
 
-    def predict(self, rgb, depth, robot, camera):
+    def predict(self, rgb, depth, robot, camera, diagnostics=False):
         if self.proc.poll() is not None:
             raise RuntimeError("The frozen perception worker exited")
         if not self.ready:
@@ -35,7 +35,10 @@ class InferenceWorker:
                 path=Path(self.scratch.name)/f"{key}.npy"
                 np.save(path,value,allow_pickle=False)
                 paths[key]=str(path)
-        self.proc.stdin.write(json.dumps(dict(paths,intrinsics=camera.intrinsic()))+"\n")
+        request = dict(paths, intrinsics=camera.intrinsic())
+        if diagnostics:
+            request["diagnostics"] = True
+        self.proc.stdin.write(json.dumps(request)+"\n")
         self.proc.stdin.flush()
         result=self.proc.stdout.readline()
         if not result:

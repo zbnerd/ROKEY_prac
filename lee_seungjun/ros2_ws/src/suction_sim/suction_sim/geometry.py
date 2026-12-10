@@ -64,6 +64,11 @@ def valid_depth(z, near=.10, far=3.):
 
 
 def point_and_normal(depth, camera, u, v, radius=5):
+    point, normal, _, _ = surface_patch(depth, camera, u, v, radius)
+    return point, normal
+
+
+def surface_patch(depth, camera, u, v, radius=5):
     u,v=int(u),int(v)
     h,w=depth.shape
     if not (radius <= u < w-radius and radius <= v < h-radius):
@@ -85,7 +90,7 @@ def point_and_normal(depth, camera, u, v, radius=5):
     normal=vectors[:,0]
     if normal@center>0:
         normal=-normal
-    return center,normal
+    return center, normal, float(np.sqrt(max(0., weights[0]))), float(inliers.mean())
 
 
 def rotation(quat):

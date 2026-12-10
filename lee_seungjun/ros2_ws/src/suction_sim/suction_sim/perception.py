@@ -20,7 +20,7 @@ from .cell_contract import RESULT_MAX_AGE_NS, ROBOT_RGB_SKEW_NS
 from .geometry import Camera, depth_meters, image_array, rotation, stamp_ns, valid_depth
 from .observation import OPTICAL, validate_observation
 from .worker import InferenceWorker
-from . import tabletop
+from . import robust, tabletop
 
 
 def camera_transform(msg):
@@ -34,7 +34,8 @@ class Perception(Node):
     def __init__(self):
         super().__init__("suction_perception")
         for key, value in (("manifest",""),("worker",""),("worker_python","/usr/bin/python"),
-                           ("worker_pythonpath",""),("enable_ml",False),("dynamic_geometry",False)):
+                           ("worker_pythonpath",""),("enable_ml",False),("dynamic_geometry",False),
+                           ("phase12_robust",False)):
             self.declare_parameter(key,value)
         self.samples={}
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="frozen_inference")
@@ -51,10 +52,11 @@ class Perception(Node):
         self.cloud=self.create_publisher(PointCloud2,"/cell/product_cloud",qos_profile_sensor_data)
         self.mask=self.create_publisher(Image,"/cell/product_mask",qos_profile_sensor_data)
         self.region=self.create_publisher(Image,"/cell/suction_mask",qos_profile_sensor_data)
-        self.create_timer(.12,self.tick)
         self.previous=-1
         self.last_clock_ns = None
         self.dynamic_geometry = self.get_parameter("dynamic_geometry").value
+        self.phase12 = self.get_parameter("phase12_robust").value
+        self.create_timer(.04 if self.phase12 else .12, self.tick)
         if self.get_parameter("enable_ml").value:
             self.worker = InferenceWorker(
                 script=self.get_parameter("worker").value,
@@ -109,7 +111,7 @@ class Perception(Node):
                        time.perf_counter(),int(stamp_ns(dep.header.stamp)-frame),processing_start)
         self.publish_cloud(img.header,depth,camera)
         if self.worker:
-            self.future=self.pool.submit(self.worker.predict,rgb,depth,robot,camera)
+            self.future=self.pool.submit(self.worker.predict,rgb,depth,robot,camera,self.phase12)
         else:
             self.emit(None)
 
@@ -143,6 +145,10 @@ class Perception(Node):
                     inference["product_observation"], depth, camera, rot, shift, objects)
                 result["dynamic"]["ml_localization"] = tabletop.associate_model(
                     inference["product_observation"], depth, camera, rot, shift, objects, localization_only=True)
+                if self.phase12 and "phase12" in product:
+                    methods, diagnostic = robust.routes(product, depth, camera, rot, shift, objects, dynamic)
+                    diagnostic["gpu_worker_product_ms"] = product["elapsed_ms"]
+                    result["dynamic"].update(methods, phase12=diagnostic)
             elif fresh:
                 h, w = mask.shape
                 self.mask.publish(Image(header=header, height=h, width=w, encoding="mono8",

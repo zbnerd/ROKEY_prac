@@ -13,6 +13,7 @@ from .cell_contract import EpisodeError, HOME, INPUT_MAX_AGE_NS, TOP, WORLD_Z
 from .episode import Cell
 from .geometry import matrix_quaternion, rotation
 from .motion import pose, xyz
+from .robust import ROUTES, stable_frames
 from .tabletop import PLACE_SLOTS, inside_xy
 
 
@@ -82,14 +83,14 @@ class DynamicCell(Cell):
         self.until(lambda: self.tf.can_transform("base_link", "suction_tip", Time()), 5., "tcp_tf_unavailable")
         self.scene.install_static_scene(dynamic=True)
 
-    def fresh_observation(self, *, after=0, ml=False):
+    def fresh_observation(self, *, after=0, ml=False, timeout=12.):
         def fresh():
             message = self.samples.get("perception", {})
             stamp = message.get("stamp_ns", -1)
             return (message.get("valid") and "dynamic" in message and stamp >= after
                     and 0 <= self.get_clock().now().nanoseconds - stamp <= INPUT_MAX_AGE_NS
                     and (not ml or message.get("inference") is not None))
-        self.until(fresh, 12., "dynamic_observation_missing" if not ml else "dynamic_ml_observation_missing")
+        self.until(fresh, timeout, "dynamic_observation_missing" if not ml else "dynamic_ml_observation_missing")
         return self.samples["perception"]
 
     def references(self):
@@ -130,7 +131,7 @@ class DynamicCell(Cell):
         self.event("Perception", inference_latency_ms=data["processing_ms"],
                    observation_stamp=message["stamp_ns"], product_detections=len(product.get("product_categories", [])),
                    model_masks=len(product.get("instance_polygons", [])), instances=len(data["objects"]),
-                   tf_chain_error=data["tf_chain_error"])
+                   tf_chain_error=data["tf_chain_error"], candidate_diagnostics=data.get("phase12"))
         objects = {obj["id"]: obj for obj in data["objects"]}
         if condition == "oracle":
             # Simulator transforms may supply the target only in this explicit control condition.
@@ -153,6 +154,8 @@ class DynamicCell(Cell):
                          object_id=-1, source="oracle")], objects
         if condition.startswith("ml") and (message.get("inference") or {}).get("error"):
             raise EpisodeError("frozen_worker_error:" + message["inference"]["error"])
+        if condition not in data:
+            raise EpisodeError("perception_route_unavailable:" + condition)
         candidates = [c for c in data[condition] if c["object_id"] in objects
                       and not objects[c["object_id"]]["in_drop_area"]]
         if condition == "geometry":
@@ -163,6 +166,35 @@ class DynamicCell(Cell):
         elif condition == "ml":
             candidates.sort(key=lambda c: -c["score"])
         return candidates, objects
+
+    def selection(self, after, condition):
+        wait_start = time.monotonic()
+        message = self.fresh_observation(after=after, ml=condition.startswith("ml"))
+        candidates, objects = self.select(message, condition)
+        if condition != "ml_temporal":
+            return message, candidates, objects
+        frames = [candidates]
+        maximum = time.monotonic() + 1.25
+        for _ in range(3):
+            remain = maximum - time.monotonic()
+            if remain <= 0:
+                break
+            try:
+                message = self.fresh_observation(after=message["stamp_ns"] + 1, ml=True, timeout=remain)
+            except EpisodeError as error:
+                if str(error) != "dynamic_ml_observation_missing":
+                    raise
+                break
+            candidates, objects = self.select(message, condition)
+            frames.append(candidates)
+            stable = stable_frames(frames)
+            if stable:
+                self.event("Temporal_support", frames=len(frames), stable=len(stable),
+                           observation_window_ms=(time.monotonic()-wait_start)*1000)
+                return message, stable, objects
+        self.event("Temporal_support", frames=len(frames), stable=0,
+                   observation_window_ms=(time.monotonic()-wait_start)*1000)
+        return message, [], objects
 
     def available_slots(self, objects, obj):
         placed = [obj for obj in objects if obj["in_drop_area"]]
@@ -265,6 +297,8 @@ class DynamicCell(Cell):
         begin = time.monotonic()
         failure, name = "", None
         detected = False
+        valid_candidates = 0
+        selected_source, selected_axis, axial_disagreement = None, None, None
         count, references_count = 0, 0
         distances, yaw = [], []
         self.last_clock = self.get_clock().now().nanoseconds
@@ -274,14 +308,19 @@ class DynamicCell(Cell):
             self.motion.fk_check()
             planned = set()
             for _ in range(MAX_ATTEMPTS):
-                message = self.fresh_observation(after=ready_at, ml=condition.startswith("ml"))
-                candidates, objects = self.select(message, condition)
+                message, candidates, objects = self.selection(ready_at, condition)
+                valid_candidates = max(valid_candidates, len(candidates))
                 inferred = message.get("inference") or {}
                 if condition.startswith("ml"):
                     observed_ids = {c["object_id"] for c in candidates}
                     observed = [obj for obj in message["dynamic"]["objects"] if obj["id"] in observed_ids]
-                    key = "product_categories" if condition == "ml" else "instance_polygons"
-                    detected = bool(inferred.get("product_observation", {}).get(key))
+                    if condition in ROUTES:
+                        diagnostic = message["dynamic"].get("phase12", {})
+                        key = "frozen_support_instances" if condition == "ml_ranked_frozen" else "adapted_instances"
+                        detected = diagnostic.get(key, 0) > 0
+                    else:
+                        key = "product_categories" if condition == "ml" else "instance_polygons"
+                        detected = bool(inferred.get("product_observation", {}).get(key))
                 else:
                     observed = message["dynamic"]["objects"]
                     detected = bool(observed)
@@ -298,6 +337,9 @@ class DynamicCell(Cell):
                 if not remaining:
                     raise EpisodeError(failure or "dynamic_candidates_exhausted")
                 candidate = remaining[0]
+                selected_source = candidate["source"]
+                selected_axis = candidate.get("axis_source")
+                axial_disagreement = candidate.get("pca_disagreement_deg")
                 obj = objects[candidate["object_id"]]
                 slots = self.available_slots(objects.values(), obj)
                 planned.add(tuple(np.round(candidate["xyz"], 2)))
@@ -345,6 +387,10 @@ class DynamicCell(Cell):
                        collision_or_constraint=any("collision" in row.get("reason", "") for row in logs),
                        issued_trajectories=len(planning), wall_seconds=time.monotonic() - begin,
                        inference_p50_ms=statistics.median(latencies) if latencies else None,
-                       planning_p50_ms=statistics.median(planning) if planning else None)
+                       inference_p95_ms=float(np.quantile(latencies,.95)) if latencies else None,
+                       planning_p50_ms=statistics.median(planning) if planning else None,
+                       planning_p95_ms=float(np.quantile(planning,.95)) if planning else None,
+                       valid_candidates=valid_candidates, selected_source=selected_source,
+                       selected_axis=selected_axis, pca_disagreement_deg=axial_disagreement)
         self.event("Outcome", outcome=metrics)
         return metrics

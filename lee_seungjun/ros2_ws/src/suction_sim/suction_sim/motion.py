@@ -17,6 +17,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from .cell_contract import EpisodeError, JOINTS
 from .geometry import suction_pose
+from .recording import trajectory_digest
 
 
 def pose(p, q=(0.,0.,0.,1.)):
@@ -159,6 +160,7 @@ class Motion:
         source=self.positions()
         self.cell.event(label,command="FollowJointTrajectory",planning_ms=plan_ms,
                    controller_accepted=True,points=len(trajectory.points),start_joint_rad=source,
+                   trajectory_sha256=trajectory_digest(trajectory),
                    target_joint_rad=dict(zip(trajectory.joint_names,trajectory.points[-1].positions)),
                    target_joint_vel_rad_s=dict(zip(trajectory.joint_names,trajectory.points[-1].velocities)))
         limit=min(45.,15.+4.*(duration.sec+duration.nanosec/1e9))

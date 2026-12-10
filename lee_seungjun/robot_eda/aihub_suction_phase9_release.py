@@ -315,7 +315,7 @@ def fixed_evaluation(base,output,manifest,decisions,budget):
     pair(pd.DataFrame(summary),folder/"summary")
 
 
-def benchmark(base, output, manifest,budget):
+def benchmark(base, output, manifest, budget, *, reference=None, labels=("phase8", "phase9")):
     old=base/"suction_phase8/phase8_selected_manifest.json"
     p8=old.parent
     cfg=json.loads(manifest.read_text())
@@ -336,7 +336,7 @@ def benchmark(base, output, manifest,budget):
     finally:
         robots.store.close()
     result=[]
-    for label,path in (("phase8",old),("phase9",manifest)):
+    for label, path in zip(labels, (old if reference is None else reference, manifest)):
         runtime=Phase8Observations(path)
         for name,robot in (("product",None),("product_and_robot",robot_path)):
             for sample in inputs[:4]:
@@ -357,7 +357,7 @@ def benchmark(base, output, manifest,budget):
             result.append(dict(system=label,mode=name,batch=1,items=len(ms),gpu=torch.cuda.get_device_name(),
                                p50_ms=p50,p95_ms=p95,p99_ms=p99,
                                peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20))
-        if label=="phase9":
+        if label == labels[-1]:
             write_json(output/"example_inference.json",response)
         del runtime
         gc.collect()

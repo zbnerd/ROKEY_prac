@@ -29,7 +29,8 @@ def main(manifest):
                     Image.fromarray(robot).save(path)
                 else:
                     path=None
-                result=model.predict(rgb,depth,request["intrinsics"],robot_image=path)
+                result=model.predict(rgb,depth,request["intrinsics"],robot_image=path,
+                                     diagnostics=request.get("diagnostics", False))
             print(json.dumps(result,allow_nan=False),flush=True)
         except (RuntimeError,ValueError,OSError) as exc:
             print(json.dumps({"error":str(exc)}),flush=True)

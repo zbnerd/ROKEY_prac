@@ -12,7 +12,7 @@ from aihub_suction_phase9 import folds, write_json
 
 
 def optimize_epochs(model, optimizer, epochs, batch_size, ids, train, evaluate, objective,
-                    checkpoint, dest, seed, trial, budget, maximize=True):
+                    checkpoint, dest, seed, trial, budget, maximize=True, record_loss=False):
     dest.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     scale = torch.amp.GradScaler("cuda")
@@ -20,18 +20,24 @@ def optimize_epochs(model, optimizer, epochs, batch_size, ids, train, evaluate, 
     for epoch in range(epochs):
         budget.check(12)
         model.train()
+        losses = torch.zeros(2, device="cuda") if record_loss else None
         for part in np.array_split(rng.permutation(ids), int(np.ceil(len(ids) / batch_size))):
             budget.check()
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16):
                 loss = train(part, rng)
             if loss is not None:
+                if losses is not None:
+                    losses[0] += loss.detach().float() * len(part)
+                    losses[1] += len(part)
                 scale.scale(loss).backward()
                 scale.step(optimizer)
                 scale.update()
         model.eval()
         row = evaluate()
         history.append(dict(epoch=epoch+1, **row))
+        if losses is not None:
+            history[-1]["train_loss"] = float(losses[0] / losses[1].clamp_min(1))
         pd.DataFrame(history).to_csv(dest / "learning_curve.csv", index=False)
         print(dest.name, history[-1], flush=True)
         value = row[objective]
@@ -155,6 +161,8 @@ class RGBD:
         def train(part, rng):
             rgb, depth, mask = batch(self.train, obj, part,
                     state["depth_scale" if point_mode else "depth_raw_p95"], params["size"] if point_mode else 128, aff)
+            if params.get("rgbd_noise"):
+                rgb, depth = corrupt_rgbd(rgb, depth, params["rgbd_noise"])
             if point_mode:
                 margin = rng.choice((-1,0,1))
                 if margin:
@@ -184,8 +192,18 @@ class RGBD:
         def score():
             return self.make_prediction(model, state, params, "screen")[0]
         result = optimize_epochs(model,opt,epochs,params["batch_size"],idx,train,score,
-                                 "pck_50" if point_mode else "iou",save,dest,seed,trial,self.budget)
+                                 "pck_50" if point_mode else "iou",save,dest,seed,trial,self.budget,
+                                 record_loss=params.get("record_loss", False))
         return path,result
+
+
+def corrupt_rgbd(rgb, depth, strength):
+    """Training-only exposure changes and independent missing depth samples."""
+    shape = (len(rgb), 1, 1, 1)
+    exposure = 1 + (torch.rand(shape, device=rgb.device) * 2 - 1) * strength
+    rgb = rgb * exposure
+    depth = depth.masked_fill(torch.rand_like(depth) < strength * .12, 0.)
+    return rgb, depth
 
 
 def resize_heatmap(raw, params):

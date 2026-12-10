@@ -10,6 +10,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.duration import Duration
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from geometry_msgs.msg import Pose
@@ -23,6 +24,7 @@ from .journal import EpisodeJournal
 from .motion import Motion, pose, xyz
 from .planning_scene import CollisionScene
 from .suction import Vacuum
+from .robust import ROUTES
 
 
 class Cell(Node):
@@ -220,17 +222,19 @@ class Cell(Node):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("condition",choices=["oracle","geometry","ml","ml_localization"])
+    p.add_argument("condition",choices=["oracle","geometry","ml","ml_localization",*ROUTES])
     p.add_argument("output",type=Path)
     p.add_argument("--mode", choices=["fixed", "randomized", "current"], default="fixed")
     p.add_argument("--seed", type=int, default=410)
     p.add_argument("--objects", type=int, choices=(1, 2, 3), default=1)
     p.add_argument("--episodes",type=int,default=1)
     p.add_argument("--offset",type=int,default=0)
+    p.add_argument("--require-recording", action="store_true",
+                   help="Require DDS subscriptions and acknowledgement for trajectory and episode topics")
     args=p.parse_args()
     if not 1<=args.episodes<=30 or not 0<=args.offset<=29 or args.offset+args.episodes>30:
         p.error("The condition limit is 30 episodes")
-    if args.mode == "fixed" and (args.objects != 1 or args.condition == "ml_localization"):
+    if args.mode == "fixed" and (args.objects != 1 or args.condition not in ("oracle","geometry","ml")):
         p.error("The fixed baseline uses one object and supports oracle, geometry and ml")
     args.output.mkdir(parents=True,exist_ok=True)
     rclpy.init()
@@ -243,7 +247,15 @@ def main():
                            object_limit=args.objects)
     try:
         node.ready()
+        publishers = (node.motion.issued, node.journal.events)
+        if args.require_recording:
+            node.until(lambda: all(p.get_subscription_count() for p in publishers), 8.,
+                       "recorder_subscriptions_missing")
         rows=[node.episode(args.offset+i+1,args.condition) for i in range(args.episodes)]
+        if args.require_recording:
+            for publisher in publishers:
+                if not publisher.wait_for_all_acked(Duration(seconds=3)):
+                    raise EpisodeError("recorder_ack_timeout:" + publisher.topic_name)
         keys=sorted(set().union(*(r.keys() for r in rows)))
         with (args.output/f"{args.condition}_{args.offset}_results.csv").open("w",newline="") as file:
             writer=csv.DictWriter(file,fieldnames=keys)
@@ -252,4 +264,5 @@ def main():
         print(json.dumps(rows,indent=2))
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()

@@ -98,7 +98,8 @@ class Axis:
                                        samples=params["samples"]),path)
         score = lambda: self.score([model],params,"screen")[0]
         result = optimize_epochs(model,opt,epochs,params["batch_size"],active,train,score,
-                                 "mean",save,dest,seed,trial,self.budget,maximize=False)
+                                 "mean",save,dest,seed,trial,self.budget,maximize=False,
+                                 record_loss=params.get("record_loss", False))
         return path,result
 
 
@@ -270,5 +271,6 @@ class Behavior:
         path=dest/"selected.pt"
         save=lambda:torch.save(dict(model=mdl.state_dict(),scaler=str(self.scaler_path)),path)
         score=lambda:self.score(mdl,"screen",self.q)[0]
-        result=optimize_epochs(mdl,opt,epochs,64,self.fit_ids,train,score,"domain_macro_f1",save,dest,seed,trial,self.budget)
+        result=optimize_epochs(mdl,opt,epochs,64,self.fit_ids,train,score,"domain_macro_f1",save,dest,seed,trial,
+                               self.budget,record_loss=params.get("record_loss", False))
         return path,result
